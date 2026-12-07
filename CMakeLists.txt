@@ -123,8 +123,17 @@ endif()
 # submission cost) vs. time spent inside eglSwapBuffers() itself (GPU
 # flush/present + vblank wait, if any). Combine with DISABLE_VSYNC to strip
 # the vblank wait out of the second number too.
-option(PROFILE_FRAME_TIME "Diagnostic: log the CPU-submission vs eglSwapBuffers() time split every ~60 frames" ON)
-add_definitions(-DPROFILE_FRAME_TIME)
+option(PROFILE_FRAME_TIME "Diagnostic: log the CPU-submission vs eglSwapBuffers() time split every ~60 frames" OFF)
+if (PROFILE_FRAME_TIME)
+  add_definitions(-DPROFILE_FRAME_TIME)
+endif()
+
+# Diagnostic: hooks glitch::collada::CSkinnedMesh::skin to measure CPU skinning per frame (the
+# candidate to move to a GPU vertex shader). Slows the build overall (SO_CONTINUE per call).
+option(PROFILE_SKINNING "Diagnostic: log CPU skinning ms/frame in [skin_profile]" OFF)
+if (PROFILE_SKINNING)
+  add_definitions(-DPROFILE_SKINNING)
+endif()
 
 # makes sincos, sincosf, etc. visible
 add_definitions(-D_GNU_SOURCE -D__POSIX_VISIBLE=999999)
@@ -149,6 +158,8 @@ add_executable(${CMAKE_PROJECT_NAME}
                source/dynlib.c
                source/java.c
                source/patch.c
+               source/menu_nav.c
+               source/port_menu.c
                source/video.cpp
                source/audio.cpp
                source/reimpl/bits/_ctype.c
@@ -162,6 +173,7 @@ add_executable(${CMAKE_PROJECT_NAME}
                source/reimpl/time64.c
                source/reimpl/asset_manager.cpp
                source/utils/dialog.c
+               source/utils/font8x8.c
                source/utils/glutil.c
                source/utils/init.c
                source/utils/logger.c
@@ -176,6 +188,8 @@ add_executable(${CMAKE_PROJECT_NAME}
 
 add_subdirectory(lib/libc_bridge)
 add_dependencies(${CMAKE_PROJECT_NAME} SceLibcBridge)
+
+add_subdirectory("/Volumes/TOSHIBA EXT/PSVITA Develop/menu-extras-vita" vita_extras_menu)
 
 target_include_directories(${CMAKE_PROJECT_NAME} SYSTEM
                            PUBLIC ${CMAKE_SOURCE_DIR}/lib
@@ -204,7 +218,7 @@ target_include_directories(${CMAKE_PROJECT_NAME}
 # actualice el nivel ENTERO cada frame) y tambien la mas riesgosa: el bypass es
 # lo que arreglo el bug de enemigos invisibles. Default 0 = comportamiento
 # historico, sin cambios.
-set(CULLING_MODE "0" CACHE STRING "0=bypass total (default/seguro), 1=culling de update activo, 2=culling stock del motor")
+set(CULLING_MODE "1" CACHE STRING "0=bypass total, 1=culling de update activo (default), 2=culling stock del motor")
 add_definitions(-DCULLING_MODE=${CULLING_MODE})
 
 option(VITAGL_EXTRA_SPEEDHACKS "Compilar vitaGL con el set AGRESIVO de speedhacks (puede crashear/glitchear)" OFF)
@@ -317,6 +331,7 @@ target_link_libraries(${CMAKE_PROJECT_NAME}
                       ScePower_stub
                       SceTouch_stub
                       SceVshBridge_stub
+                      vita_extras_menu
                       )
 
 vita_create_self(eboot.bin ${CMAKE_PROJECT_NAME} UNSAFE NOASLR)
@@ -326,15 +341,34 @@ vita_create_vpk(${VITA_VPKNAME}.vpk ${VITA_TITLEID} eboot.bin
                 FILE ${CMAKE_SOURCE_DIR}/extras/cpuinfo cpuinfo
                 ${CMAKE_SOURCE_DIR}/extras/meminfo meminfo
                 ${CMAKE_SOURCE_DIR}/sce_sys/icon0.png sce_sys/icon0.png
-                ${CMAKE_SOURCE_DIR}/sce_sys/pic0.png sce_sys/pic0.png
                 ${CMAKE_SOURCE_DIR}/sce_sys/livearea/contents/startup.png sce_sys/livearea/contents/startup.png
                 ${CMAKE_SOURCE_DIR}/sce_sys/livearea/contents/bg0.png sce_sys/livearea/contents/bg0.png
                 ${CMAKE_SOURCE_DIR}/sce_sys/livearea/contents/template.xml sce_sys/livearea/contents/template.xml
+                ${CMAKE_SOURCE_DIR}/sce_sys/manual/en/001.png sce_sys/manual/001.png
+                ${CMAKE_SOURCE_DIR}/sce_sys/manual/en/002.png sce_sys/manual/002.png
+                ${CMAKE_SOURCE_DIR}/sce_sys/manual/en/003.png sce_sys/manual/003.png
+                ${CMAKE_SOURCE_DIR}/sce_sys/manual/en/001.png sce_sys/manual/01/001.png
+                ${CMAKE_SOURCE_DIR}/sce_sys/manual/en/002.png sce_sys/manual/01/002.png
+                ${CMAKE_SOURCE_DIR}/sce_sys/manual/en/003.png sce_sys/manual/01/003.png
+                ${CMAKE_SOURCE_DIR}/sce_sys/manual/en/001.png sce_sys/manual/18/001.png
+                ${CMAKE_SOURCE_DIR}/sce_sys/manual/en/002.png sce_sys/manual/18/002.png
+                ${CMAKE_SOURCE_DIR}/sce_sys/manual/en/003.png sce_sys/manual/18/003.png
+                ${CMAKE_SOURCE_DIR}/sce_sys/manual/es/001.png sce_sys/manual/03/001.png
+                ${CMAKE_SOURCE_DIR}/sce_sys/manual/es/002.png sce_sys/manual/03/002.png
+                ${CMAKE_SOURCE_DIR}/sce_sys/manual/es/003.png sce_sys/manual/03/003.png
+                ${CMAKE_SOURCE_DIR}/sce_sys/manual/pt/001.png sce_sys/manual/07/001.png
+                ${CMAKE_SOURCE_DIR}/sce_sys/manual/pt/002.png sce_sys/manual/07/002.png
+                ${CMAKE_SOURCE_DIR}/sce_sys/manual/pt/003.png sce_sys/manual/07/003.png
+                ${CMAKE_SOURCE_DIR}/sce_sys/manual/pt/001.png sce_sys/manual/17/001.png
+                ${CMAKE_SOURCE_DIR}/sce_sys/manual/pt/002.png sce_sys/manual/17/002.png
+                ${CMAKE_SOURCE_DIR}/sce_sys/manual/pt/003.png sce_sys/manual/17/003.png
                 # DH2's engine tries to load "/system/fonts/droidsans.ttf" via FreeType (a real
                 # Android font path that obviously doesn't exist on Vita) and gets a NULL FILE* --
                 # source/reimpl/io.c redirects that exact path to this bundled, freely-redistributable
                 # substitute font (Bitstream Vera/DejaVu license, not derived from Gameloft's assets).
                 ${CMAKE_SOURCE_DIR}/extras/fonts/DejaVuSans.ttf DejaVuSans.ttf
+                # Generated blob shadow for the missing spot_shadow.tga, see source/reimpl/io.c.
+                ${CMAKE_SOURCE_DIR}/extras/spot_shadow.tga spot_shadow.tga
                 )
 
 add_custom_target(send

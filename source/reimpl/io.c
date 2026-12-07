@@ -9,6 +9,11 @@
 
 #include "reimpl/io.h"
 
+IoProf g_io_prof;
+// Times one real (non-cache) stdio/fd call into g_io_prof for main.c's [boot] timeline.
+#define IO_TIMED(expr) ({ uint64_t _t0 = sceKernelGetProcessTimeWide(); __typeof__(expr) _r = (expr); \
+    g_io_prof.rw_us += sceKernelGetProcessTimeWide() - _t0; g_io_prof.rw_calls++; _r; })
+
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/unistd.h>
@@ -248,6 +253,7 @@ static void fcache_populate(const char *path, FILE *real_file) {
     unsigned char *buf = (unsigned char *) malloc((size_t) size);
     if (!buf) return;
 
+    uint64_t io_t0 = sceKernelGetProcessTimeWide();
 #ifdef USE_SCELIBC_IO
     size_t got = sceLibcBridge_fread(buf, 1, (size_t) size, real_file);
     sceLibcBridge_fseek(real_file, 0, SEEK_SET);
@@ -255,6 +261,8 @@ static void fcache_populate(const char *path, FILE *real_file) {
     size_t got = fread(buf, 1, (size_t) size, real_file);
     fseek(real_file, 0, SEEK_SET);
 #endif
+    g_io_prof.read_us += sceKernelGetProcessTimeWide() - io_t0;
+    g_io_prof.read_bytes += got;
     if (got != (size_t) size) {
         free(buf);
         return;
@@ -369,11 +377,19 @@ FILE * fopen_soloader(const char * filename, const char * mode) {
         return fopen_soloader("app0:DejaVuSans.ttf", mode);
     }
 
+    uint64_t io_t0 = sceKernelGetProcessTimeWide();
 #ifdef USE_SCELIBC_IO
     FILE* ret = sceLibcBridge_fopen(filename, mode);
 #else
     FILE* ret = fopen(filename, mode);
 #endif
+    g_io_prof.open_us += sceKernelGetProcessTimeWide() - io_t0;
+    g_io_prof.opens++;
+    if (!ret) g_io_prof.misses++;
+    // Real Racing HD fix: SceLibc's default stdio buffer is tiny, so every small fread/fwrite the
+    // engine makes (savegame chunks, FreeType, parsers) became its own sceIoRead/sceIoWrite.
+    if (ret) setvbuf_soloader(ret, NULL, _IOFBF, 64 * 1024);
+    strncpy(g_io_prof.last_file, filename, sizeof(g_io_prof.last_file) - 1);
 
     // Write-intent opens ("w+b"/"a+b"/"r+" -- the engine's save path) are
     // rare (a handful per save) but are THE diagnostic signal for "saves
@@ -458,6 +474,11 @@ FILE * fopen_soloader(const char * filename, const char * mode) {
                      (int) (base - filename), filename);
             ret = fopen_soloader(redirected, mode);
             if (ret) return ret;
+        } else if (strcmp(base, "spot_shadow.tga") == 0) {
+            // Player blob shadow: absent from every APK/cache we have (log_039: both data/ and the
+            // qata/ fallback miss), so the quad drew untextured as a cyan diamond. Ours, generated
+            // radial falloff (extras/spot_shadow.tga), not Gameloft art.
+            return fopen_soloader("app0:spot_shadow.tga", mode);
         } else if (strcmp(base, "fx_spark.tga") == 0) {
             // Redirect fairy sparkles/aura to golden/yellow lens flare
             char redirected[512];
@@ -572,7 +593,7 @@ int fclose_soloader(FILE * f) {
         return 0;
     }
 #ifdef USE_SCELIBC_IO
-    int ret = sceLibcBridge_fclose(f);
+    int ret = IO_TIMED(sceLibcBridge_fclose(f));
 #else
     int ret = fclose(f);
 #endif
@@ -609,7 +630,7 @@ size_t fread_soloader(void *ptr, size_t size, size_t nmemb, FILE *f) {
         return items;
     }
 #ifdef USE_SCELIBC_IO
-    return sceLibcBridge_fread(ptr, size, nmemb, f);
+    return IO_TIMED(sceLibcBridge_fread(ptr, size, nmemb, f));
 #else
     return fread(ptr, size, nmemb, f);
 #endif
@@ -625,7 +646,7 @@ size_t fwrite_soloader(const void *ptr, size_t size, size_t nmemb, FILE *f) {
         return 0;
     }
 #ifdef USE_SCELIBC_IO
-    size_t ret = sceLibcBridge_fwrite(ptr, size, nmemb, f);
+    size_t ret = IO_TIMED(sceLibcBridge_fwrite(ptr, size, nmemb, f));
 #else
     size_t ret = fwrite(ptr, size, nmemb, f);
 #endif
@@ -651,7 +672,7 @@ int fseek_soloader(FILE *f, long offset, int whence) {
         return ok ? 0 : -1;
     }
 #ifdef USE_SCELIBC_IO
-    return sceLibcBridge_fseek(f, offset, whence);
+    return IO_TIMED(sceLibcBridge_fseek(f, offset, whence));
 #else
     return fseek(f, offset, whence);
 #endif
@@ -718,7 +739,7 @@ int ferror_soloader(FILE *f) {
 int fflush_soloader(FILE *f) {
     if (fcache_is_handle(f)) return 0; // read-only, nothing to flush
 #ifdef USE_SCELIBC_IO
-    int ret = sceLibcBridge_fflush(f);
+    int ret = IO_TIMED(sceLibcBridge_fflush(f));
 #else
     int ret = fflush(f);
 #endif
@@ -733,7 +754,7 @@ int fgetc_soloader(FILE *f) {
         return fread_soloader(&c, 1, 1, f) == 1 ? (int) c : EOF;
     }
 #ifdef USE_SCELIBC_IO
-    return sceLibcBridge_fgetc(f);
+    return IO_TIMED(sceLibcBridge_fgetc(f));
 #else
     return fgetc(f);
 #endif
@@ -749,7 +770,7 @@ int fputc_soloader(int c, FILE *f) {
         return EOF;
     }
 #ifdef USE_SCELIBC_IO
-    return sceLibcBridge_fputc(c, f);
+    return IO_TIMED(sceLibcBridge_fputc(c, f));
 #else
     return fputc(c, f);
 #endif
@@ -776,7 +797,7 @@ char *fgets_soloader(char *str, int n, FILE *f) {
         return str;
     }
 #ifdef USE_SCELIBC_IO
-    return sceLibcBridge_fgets(str, n, f);
+    return IO_TIMED(sceLibcBridge_fgets(str, n, f));
 #else
     return fgets(str, n, f);
 #endif
@@ -788,7 +809,7 @@ int fputs_soloader(const char *str, FILE *f) {
         return EOF;
     }
 #ifdef USE_SCELIBC_IO
-    return sceLibcBridge_fputs(str, f);
+    return IO_TIMED(sceLibcBridge_fputs(str, f));
 #else
     return fputs(str, f);
 #endif
@@ -842,7 +863,7 @@ int close_soloader(int fd) {
 // are what a silently-lost save looks like, so warn Release-visibly; the
 // success path stays quiet (writes are hot once a save actually streams).
 ssize_t write_soloader(int fd, const void *buf, size_t count) {
-    ssize_t ret = write(fd, buf, count);
+    ssize_t ret = IO_TIMED(write(fd, buf, count));
     if (ret < 0)
         l_warn("[save_io] write(fd=%d, %u bytes) failed: %d", fd, (unsigned) count, (int) ret);
     return ret;

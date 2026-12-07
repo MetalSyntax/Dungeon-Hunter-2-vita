@@ -15,6 +15,7 @@
 #include <string.h>
 
 #include <kubridge.h>
+#include <psp2/kernel/processmgr.h>
 #include <so_util/so_util.h>
 
 #include "utils/logger.h"
@@ -161,6 +162,22 @@ static int hook_VoxSoundManager_StopAllSounds(void *this_, int fade_ms) {
     return SO_CONTINUE(int, s_hook_stop_all_sounds, this_, fade_ms);
 }
 
+#ifdef PROFILE_SKINNING
+// Diagnostic only (PROFILE_SKINNING): times the engine's CPU skinning to decide whether moving it to a
+// GPU vertex shader is worth it. SO_CONTINUE re-patches code on every call, so this build runs slower
+// overall; the measured time is still just skin() itself. Reported by gl_swap()'s [frame_profile].
+unsigned long long g_skin_us = 0;
+unsigned int g_skin_calls = 0;
+static so_hook s_hook_skin;
+static int hook_CSkinnedMesh_skin(void *this_, unsigned int buf) {
+    uint64_t t0 = sceKernelGetProcessTimeWide();
+    int r = SO_CONTINUE(int, s_hook_skin, this_, buf);
+    g_skin_us += sceKernelGetProcessTimeWide() - t0;
+    g_skin_calls++;
+    return r;
+}
+#endif
+
 // Engine's own drain-all (the exact call Application::Quit makes). Called
 // from main.c on a timer (only when g_savejobs_pending) and at exit.
 void savejobs_drain(void) {
@@ -270,7 +287,7 @@ void so_patch(void) {
     //   2 = culling stock del motor, sin ningun hook. Es el modo mas rapido y el
     //       que con mas probabilidad devuelve el bug de enemigos invisibles.
 #ifndef CULLING_MODE
-#define CULLING_MODE 0
+#define CULLING_MODE 1
 #endif
 
 #if CULLING_MODE < 2
@@ -397,4 +414,13 @@ void so_patch(void) {
             l_warn("audio: VoxSoundManager::StopAllSounds not found, Quit-time audio race unpatched");
         }
     }
+#ifdef PROFILE_SKINNING
+    {
+        void *sym = (void *)so_symbol(&so_mod, "_ZN6glitch7collada12CSkinnedMesh4skinEj");
+        if (sym) {
+            s_hook_skin = hook_addr((uintptr_t)sym, (uintptr_t)&hook_CSkinnedMesh_skin);
+            l_error("[skin_profile] hooked CSkinnedMesh::skin");
+        }
+    }
+#endif
 }

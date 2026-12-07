@@ -927,6 +927,13 @@ void video_play(const char *name) {
         l_warn("video: timed out waiting for video decoder to become active (%s)", path);
     }
 
+    int fbo_was_active = gl_game_fbo_is_active();
+    int fbo_w = 0, fbo_h = 0;
+    if (fbo_was_active) {
+        glutil_get_render_target_size(&fbo_w, &fbo_h);
+        gl_game_fbo_set_active(0, 0, 0);
+    }
+
     extern volatile int g_loop_iter;
     while (sceAvPlayerIsActive(handle)) {
         g_loop_iter++;
@@ -1094,6 +1101,10 @@ void video_play(const char *name) {
 
     sceAvPlayerStop(handle);
     sceAvPlayerClose(handle);
+
+    if (fbo_was_active) {
+        gl_game_fbo_set_active(1, fbo_w, fbo_h);
+    }
 
     l_success("video: %s (%s)", skipped ? "skipped" : "finished", path);
 }

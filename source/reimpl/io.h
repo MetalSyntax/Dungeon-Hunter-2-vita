@@ -72,6 +72,14 @@ int open_soloader(const char * path, int oflag, ...);
 
 FILE * fopen_soloader(const char * filename, const char * mode);
 
+// Load-time profile (read by main.c's boot timeline). Unlocked: approximate under threads, diagnostic only.
+typedef struct {
+    unsigned long long open_us, read_us, rw_us;
+    unsigned int opens, misses, read_bytes, rw_calls;
+    char last_file[128];
+} IoProf;
+extern IoProf g_io_prof;
+
 DIR *opendir_soloader(char *name);
 
 int stat_soloader(const char * path, stat64_bionic * buf);

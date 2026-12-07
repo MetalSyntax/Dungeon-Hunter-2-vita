@@ -195,6 +195,12 @@ void glUniform4fv_soloader(GLint location, GLsizei count, const GLfloat *value);
 // signal -- a compressed blob where every byte is identical, which cannot
 // encode real image detail regardless of format. Wired into dynlib.c in
 // place of the raw glCompressedTexImage2D entry point.
+// Accumulated texture-upload time (us), read by main.c's boot timeline.
+extern unsigned long long g_tex_upload_us;
+void glTexImage2D_soloader(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height,
+                           GLint border, GLenum format, GLenum type, const void *data);
+void glTexSubImage2D_soloader(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width,
+                              GLsizei height, GLenum format, GLenum type, const void *data);
 void glCompressedTexImage2D_soloader(GLenum target, GLint level, GLenum internalformat,
                                       GLsizei width, GLsizei height, GLint border,
                                       GLsizei imageSize, const void *data);
@@ -246,6 +252,13 @@ void glDepthRangef_soloader(GLclampf n, GLclampf f);
 // as they are). Wired into dynlib.c in place of the raw glBindFramebuffer
 // entry point.
 void glBindFramebuffer_soloader(GLenum target, GLuint framebuffer);
+
+// Optional offscreen FBO (with depth24+stencil8 for GameSWF) used when
+// Aspect Ratio = ORIGINAL 3:2 or Scaling Filter != SMOOTH.
+// filter_mode: 0 = NEAR (GL_NEAREST), 1 = SMOOTH (GL_LINEAR), 2 = SHARP (unsharp mask).
+int gl_game_fbo_set_active(int enable, int w, int h);
+int gl_game_fbo_is_active(void);
+void gl_game_present(int x, int y, int w, int h, int filter_mode);
 
 #ifdef __cplusplus
 };

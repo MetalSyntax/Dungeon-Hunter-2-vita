@@ -22,6 +22,7 @@ set -e
 #                                    o ya estamos genuinamente por debajo de
 #                                    eso?" antes de invertir en algo mas
 #                                    invasivo como --downsample-test.
+#      ./build.sh --skin-profile -> mide el skinning por CPU por frame ([skin_profile]).
 #      ./build.sh --hack-safe    -> build con el set SEGURO de speedhacks de
 #                                    vitaGL: solo los que abaratan codigo de
 #                                    CPU, ninguno que cambie como se le habla a
@@ -95,7 +96,7 @@ set -e
 # CMakeCache.txt antes de configurar, nunca se deja ninguno sin mencionar.
 
 VPK_OUTPUT_NAME="dungeon_hunter_2"
-CMAKE_EXTRA_ARGS=(-DVITA_VPKNAME="$VPK_OUTPUT_NAME" -DDISABLE_VSYNC=OFF -DDOWNSAMPLE_RENDER=OFF -DPROFILE_FRAME_TIME=OFF -DDUMP_COMPILED_SHADERS=OFF)
+CMAKE_EXTRA_ARGS=(-DVITA_VPKNAME="$VPK_OUTPUT_NAME" -DDISABLE_VSYNC=OFF -DDOWNSAMPLE_RENDER=OFF -DPROFILE_FRAME_TIME=OFF -DDUMP_COMPILED_SHADERS=OFF -DPROFILE_SKINNING=OFF)
 
 # Extraemos un preset universal (debug/release/relwithdebinfo/minsizerel) de
 # los argumentos si esta presente, dejando el resto (los flags de diagnostico
@@ -116,13 +117,13 @@ set -- "${REMAINING_ARGS[@]}"
 
 if [ "$1" = "--no-vsync-test" ]; then
     VPK_OUTPUT_NAME="dungeon_hunter_2_novsync_test"
-    CMAKE_EXTRA_ARGS=(-DVITA_VPKNAME="$VPK_OUTPUT_NAME" -DDISABLE_VSYNC=ON -DDOWNSAMPLE_RENDER=OFF -DPROFILE_FRAME_TIME=OFF -DDUMP_COMPILED_SHADERS=OFF)
+    CMAKE_EXTRA_ARGS=(-DVITA_VPKNAME="$VPK_OUTPUT_NAME" -DDISABLE_VSYNC=ON -DDOWNSAMPLE_RENDER=OFF -DPROFILE_FRAME_TIME=OFF -DDUMP_COMPILED_SHADERS=OFF -DPROFILE_SKINNING=OFF)
 elif [ "$1" = "--profile-frame-time" ]; then
     VPK_OUTPUT_NAME="dungeon_hunter_2_profile_test"
     # DISABLE_VSYNC=ON junto con esto -- ver el comentario de cabecera: si no,
     # el numero de "eglSwapBuffers" queda dominado por la espera de vblank y
     # no dice nada sobre cuanto tiempo de GPU real se esta usando.
-    CMAKE_EXTRA_ARGS=(-DVITA_VPKNAME="$VPK_OUTPUT_NAME" -DDISABLE_VSYNC=ON -DDOWNSAMPLE_RENDER=OFF -DPROFILE_FRAME_TIME=ON -DDUMP_COMPILED_SHADERS=OFF)
+    CMAKE_EXTRA_ARGS=(-DVITA_VPKNAME="$VPK_OUTPUT_NAME" -DDISABLE_VSYNC=ON -DDOWNSAMPLE_RENDER=OFF -DPROFILE_FRAME_TIME=ON -DDUMP_COMPILED_SHADERS=OFF -DPROFILE_SKINNING=OFF)
 elif [ "$1" = "--downsample-test" ]; then
     VPK_OUTPUT_NAME="dungeon_hunter_2_downsample_test"
     # Default 3/4 = 720x408: exacto en los dos ejes, mismo aspect ratio de la
@@ -132,7 +133,7 @@ elif [ "$1" = "--downsample-test" ]; then
     # PROFILE_FRAME_TIME=ON: el punto entero de esta variante es MEDIR si bajar
     # la resolucion mueve la aguja, y sin el split CPU-submission/eglSwapBuffers
     # el log solo da [fps] y no se puede saber que mitad cambio.
-    CMAKE_EXTRA_ARGS=(-DVITA_VPKNAME="$VPK_OUTPUT_NAME" -DDISABLE_VSYNC=OFF -DDOWNSAMPLE_RENDER=ON -DPROFILE_FRAME_TIME=ON -DDUMP_COMPILED_SHADERS=OFF -DDS_NUM="$DS_N" -DDS_DEN="$DS_D")
+    CMAKE_EXTRA_ARGS=(-DVITA_VPKNAME="$VPK_OUTPUT_NAME" -DDISABLE_VSYNC=OFF -DDOWNSAMPLE_RENDER=ON -DPROFILE_FRAME_TIME=ON -DDUMP_COMPILED_SHADERS=OFF -DPROFILE_SKINNING=OFF -DDS_NUM="$DS_N" -DDS_DEN="$DS_D")
 elif [ "$1" = "--culling-test" ]; then
     # CULLING_MODE=1 por default: restaura solo el culling del lado del UPDATE y
     # deja los dos isCulled bypasseados, que es el escalon medible de menor
@@ -140,20 +141,25 @@ elif [ "$1" = "--culling-test" ]; then
     # completo, mucho mas probable que devuelva el bug de invisibilidad.
     CULL_M="${2:-1}"
     VPK_OUTPUT_NAME="dungeon_hunter_2_culling_test${CULL_M}"
-    CMAKE_EXTRA_ARGS=(-DVITA_VPKNAME="$VPK_OUTPUT_NAME" -DDISABLE_VSYNC=OFF -DDOWNSAMPLE_RENDER=OFF -DPROFILE_FRAME_TIME=ON -DDUMP_COMPILED_SHADERS=OFF -DCULLING_MODE="$CULL_M")
+    CMAKE_EXTRA_ARGS=(-DVITA_VPKNAME="$VPK_OUTPUT_NAME" -DDISABLE_VSYNC=OFF -DDOWNSAMPLE_RENDER=OFF -DPROFILE_FRAME_TIME=ON -DDUMP_COMPILED_SHADERS=OFF -DPROFILE_SKINNING=OFF -DCULLING_MODE="$CULL_M")
 elif [ "$1" = "--hack-safe" ]; then
     VPK_OUTPUT_NAME="dungeon_hunter_2_hack_safe"
     # Set SEGURO: solo speedhacks de CPU, sin tocar el camino a la GPU. Ver el
     # criterio completo en CMakeLists.txt (VITAGL_SAFE_SPEEDHACKS).
-    CMAKE_EXTRA_ARGS=(-DVITA_VPKNAME="$VPK_OUTPUT_NAME" -DDISABLE_VSYNC=OFF -DDOWNSAMPLE_RENDER=OFF -DPROFILE_FRAME_TIME=ON -DDUMP_COMPILED_SHADERS=OFF -DVITAGL_SAFE_SPEEDHACKS=ON)
+    CMAKE_EXTRA_ARGS=(-DVITA_VPKNAME="$VPK_OUTPUT_NAME" -DDISABLE_VSYNC=OFF -DDOWNSAMPLE_RENDER=OFF -DPROFILE_FRAME_TIME=ON -DDUMP_COMPILED_SHADERS=OFF -DPROFILE_SKINNING=OFF -DVITAGL_SAFE_SPEEDHACKS=ON)
 elif [ "$1" = "--speedhacks-test" ]; then
     VPK_OUTPUT_NAME="dungeon_hunter_2_speedhacks_test"
     # Set agresivo de speedhacks de vitaGL, a resolucion NATIVA para que sea
     # comparable 1:1 contra la build normal (una variable a la vez).
-    CMAKE_EXTRA_ARGS=(-DVITA_VPKNAME="$VPK_OUTPUT_NAME" -DDISABLE_VSYNC=OFF -DDOWNSAMPLE_RENDER=OFF -DPROFILE_FRAME_TIME=ON -DDUMP_COMPILED_SHADERS=OFF -DVITAGL_EXTRA_SPEEDHACKS=ON)
+    CMAKE_EXTRA_ARGS=(-DVITA_VPKNAME="$VPK_OUTPUT_NAME" -DDISABLE_VSYNC=OFF -DDOWNSAMPLE_RENDER=OFF -DPROFILE_FRAME_TIME=ON -DDUMP_COMPILED_SHADERS=OFF -DPROFILE_SKINNING=OFF -DVITAGL_EXTRA_SPEEDHACKS=ON)
 elif [ "$1" = "--shader-cache-test" ]; then
     VPK_OUTPUT_NAME="dungeon_hunter_2_shader_cache_test"
-    CMAKE_EXTRA_ARGS=(-DVITA_VPKNAME="$VPK_OUTPUT_NAME" -DDISABLE_VSYNC=OFF -DDOWNSAMPLE_RENDER=OFF -DPROFILE_FRAME_TIME=OFF -DDUMP_COMPILED_SHADERS=ON)
+    CMAKE_EXTRA_ARGS=(-DVITA_VPKNAME="$VPK_OUTPUT_NAME" -DDISABLE_VSYNC=OFF -DDOWNSAMPLE_RENDER=OFF -DPROFILE_FRAME_TIME=OFF -DDUMP_COMPILED_SHADERS=ON -DPROFILE_SKINNING=OFF)
+elif [ "$1" = "--skin-profile" ]; then
+    # Diagnostico: mide el skinning por CPU (CSkinnedMesh::skin) por frame, para
+    # decidir si vale la pena pasarlo a un vertex shader. Corre mas lento en total.
+    VPK_OUTPUT_NAME="dungeon_hunter_2_skin_profile"
+    CMAKE_EXTRA_ARGS=(-DVITA_VPKNAME="$VPK_OUTPUT_NAME" -DDISABLE_VSYNC=OFF -DDOWNSAMPLE_RENDER=OFF -DPROFILE_FRAME_TIME=ON -DDUMP_COMPILED_SHADERS=OFF -DPROFILE_SKINNING=ON)
 elif [ -n "$1" ]; then
     echo "Error: flag desconocido '$1'. Ver el comentario de cabecera de este script para la lista completa."
     exit 1

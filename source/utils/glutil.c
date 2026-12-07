@@ -13,6 +13,8 @@
 
 #include <psp2/gxm.h>
 
+extern SceGxmMultisampleMode vita_menu_msaa_mode(void);
+
 extern unsigned char vglInitWithCustomThreshold(int legacy_pool_size, int width, int height, int ram_threshold,
                                                  int cdram_threshold, int phycont_threshold, int cdlg_threshold,
                                                  unsigned int msaa);
@@ -181,10 +183,16 @@ void glutil_get_render_target_size(int *out_w, int *out_h) {
 }
 
 int glutil_screen_touch_to_logical(int screen_x, int screen_y, int *out_x, int *out_y) {
+    extern int g_aspect_original;
     if (screen_x < 0 || screen_x >= REAL_SCREEN_W || screen_y < 0 || screen_y >= REAL_SCREEN_H) {
         return 0;
     }
-    *out_x = screen_x * LOGICAL_W / REAL_SCREEN_W;
+    if (g_aspect_original) {
+        if (screen_x < 72 || screen_x >= 72 + 816) return 0;
+        *out_x = (screen_x - 72) * LOGICAL_W / 816;
+    } else {
+        *out_x = screen_x * LOGICAL_W / REAL_SCREEN_W;
+    }
     *out_y = screen_y * LOGICAL_H / REAL_SCREEN_H;
     return 1;
 }
@@ -260,7 +268,7 @@ void gl_init() {
         vglInitWithCustomThreshold(0, init_w, init_h, 24 * 1024 * 1024,
                                     40 * 1024 * 1024 /* cdram_threshold */,
                                     20 * 1024 * 1024 /* phycont_threshold */,
-                                    VGL_CDLG_THRESHOLD, SCE_GXM_MULTISAMPLE_NONE);
+                                    VGL_CDLG_THRESHOLD, vita_menu_msaa_mode());
         l_success("vitaGL initialized at %dx%d (panel fisico %dx%d, escalado por hardware)",
                   init_w, init_h, REAL_SCREEN_W, REAL_SCREEN_H);
     }
@@ -411,6 +419,14 @@ void gl_swap() {
                " + vblank wait"
 #endif
         );
+#ifdef PROFILE_SKINNING
+        extern unsigned long long g_skin_us;
+        extern unsigned int g_skin_calls;
+        l_error("[skin_profile] avg CPU skinning=%.2fms/frame (%u skin() calls/frame)",
+                (double) g_skin_us / s_profile_frame_count / 1000.0, g_skin_calls / s_profile_frame_count);
+        g_skin_us = 0;
+        g_skin_calls = 0;
+#endif
         s_cpu_us_total = 0;
         s_swap_us_total = 0;
         s_profile_frame_count = 0;
@@ -652,11 +668,14 @@ void glAttachShader_soloader(GLuint program, GLuint shader) {
 }
 
 void glUseProgram_soloader(GLuint program) {
+#ifdef DEBUG_SOLOADER
+    // Diagnostic only: linear scan per glUseProgram, and l_info is a no-op in Release anyway.
     TrackedProgram *p = find_or_track_program(program);
     if (p && !p->logged) {
         p->logged = 1;
         l_info("[gl_shader_variant] program=%u alpha_map(AL/AT)=%d", program, p->alpha_map);
     }
+#endif
     glUseProgram(program);
 }
 
@@ -1152,9 +1171,27 @@ void glVertexAttrib4fv_soloader(GLuint index, const GLfloat *v) {
     glVertexAttrib4fv(index, v);
 }
 
+unsigned long long g_tex_upload_us = 0;
+
+void glTexImage2D_soloader(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height,
+                           GLint border, GLenum format, GLenum type, const void *data) {
+    uint64_t t0 = sceKernelGetProcessTimeWide();
+    glTexImage2D(target, level, internalformat, width, height, border, format, type, data);
+    g_tex_upload_us += sceKernelGetProcessTimeWide() - t0;
+}
+
+void glTexSubImage2D_soloader(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width,
+                              GLsizei height, GLenum format, GLenum type, const void *data) {
+    uint64_t t0 = sceKernelGetProcessTimeWide();
+    glTexSubImage2D(target, level, xoffset, yoffset, width, height, format, type, data);
+    g_tex_upload_us += sceKernelGetProcessTimeWide() - t0;
+}
+
 void glCompressedTexImage2D_soloader(GLenum target, GLint level, GLenum internalformat,
                                       GLsizei width, GLsizei height, GLint border,
                                       GLsizei imageSize, const void *data) {
+#ifdef DEBUG_SOLOADER
+    // Diagnostic only: glGet + byte scan per upload, feeding an l_debug that is a no-op in Release.
     GLint tex = 0;
     glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex);
 
@@ -1181,8 +1218,10 @@ void glCompressedTexImage2D_soloader(GLenum target, GLint level, GLenum internal
     l_debug("[gl_diag_pvrtc] upload tex=%d fmt=%s (0x%04x has_alpha=%d) %dx%d size=%d frame=%d%s",
             tex, fmt_name, internalformat, has_alpha, width, height, imageSize, s_frame_counter,
             degenerate ? " DEGENERATE_ALL_BYTES_EQUAL" : "");
-
+#endif
+    uint64_t t0 = sceKernelGetProcessTimeWide();
     glCompressedTexImage2D(target, level, internalformat, width, height, border, imageSize, data);
+    g_tex_upload_us += sceKernelGetProcessTimeWide() - t0;
 }
 
 void glViewport_soloader(GLint x, GLint y, GLsizei width, GLsizei height) {
@@ -1240,11 +1279,203 @@ void glScissor_soloader(GLint x, GLint y, GLsizei width, GLsizei height) {
     glScissor(out_x, out_y, out_w, out_h);
 }
 
+static GLuint s_bound_fbo = 0;
+static GLuint s_game_fbo = 0, s_game_tex = 0, s_game_rb = 0;
+static GLuint s_blit_prog = 0, s_sharp_prog = 0;
+static int s_game_fbo_active = 0;
+static int s_game_fbo_w = 0, s_game_fbo_h = 0;
+
 void glBindFramebuffer_soloader(GLenum target, GLuint framebuffer) {
-    // Sin redirect: con la reduccion aplicada a nivel de display, el
-    // framebuffer 0 YA es el framebuffer reducido (con su depth/stencil), asi
-    // que el bind-a-0 del motor es exactamente lo que queremos que pase.
-    glBindFramebuffer(target, framebuffer);
+    s_bound_fbo = framebuffer;
+    if (s_game_fbo_active && s_game_fbo) {
+        glBindFramebuffer(target, framebuffer ? framebuffer : s_game_fbo);
+    } else {
+        glBindFramebuffer(target, framebuffer);
+    }
+}
+
+static GLuint compile_blit_prog(const char *fs_src) {
+    static const char *vs_src =
+        "attribute vec2 aPos;\n"
+        "attribute vec2 aUV;\n"
+        "varying vec2 vUV;\n"
+        "void main() { gl_Position = vec4(aPos, 0.0, 1.0); vUV = aUV; }\n";
+    GLuint v = glCreateShader(GL_VERTEX_SHADER);
+    glShaderSource(v, 1, &vs_src, NULL);
+    glCompileShader_soloader(v);
+    GLuint f = glCreateShader(GL_FRAGMENT_SHADER);
+    glShaderSource(f, 1, &fs_src, NULL);
+    glCompileShader_soloader(f);
+    GLuint p = glCreateProgram();
+    glAttachShader(p, v);
+    glAttachShader(p, f);
+    glBindAttribLocation(p, 0, "aPos");
+    glBindAttribLocation(p, 1, "aUV");
+    glLinkProgram_soloader(p);
+    glDeleteShader(v);
+    glDeleteShader(f);
+    return p;
+}
+
+int gl_game_fbo_is_active(void) {
+    return s_game_fbo_active;
+}
+
+int gl_game_fbo_set_active(int enable, int w, int h) {
+    if (!enable) {
+        if (s_game_fbo_active) {
+            s_game_fbo_active = 0;
+            glBindFramebuffer(GL_FRAMEBUFFER, s_bound_fbo);
+        }
+        return 0;
+    }
+    if (s_game_fbo && s_game_fbo_w == w && s_game_fbo_h == h) {
+        if (!s_game_fbo_active) {
+            s_game_fbo_active = 1;
+            if (s_bound_fbo == 0)
+                glBindFramebuffer(GL_FRAMEBUFFER, s_game_fbo);
+        }
+        return 1;
+    }
+
+    GLint tex = 0;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex);
+    if (!s_game_tex) glGenTextures(1, &s_game_tex);
+    glBindTexture(GL_TEXTURE_2D, s_game_tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glBindTexture(GL_TEXTURE_2D, (GLuint)tex);
+
+#ifndef GL_DEPTH24_STENCIL8
+#define GL_DEPTH24_STENCIL8 0x88F0
+#endif
+#ifndef GL_DEPTH_STENCIL_ATTACHMENT
+#define GL_DEPTH_STENCIL_ATTACHMENT 0x821A
+#endif
+
+    if (!s_game_rb) glGenRenderbuffers(1, &s_game_rb);
+    glBindRenderbuffer(GL_RENDERBUFFER, s_game_rb);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, w, h);
+
+    if (!s_game_fbo) glGenFramebuffers(1, &s_game_fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, s_game_fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s_game_tex, 0);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, s_game_rb);
+
+    GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    if (st != GL_FRAMEBUFFER_COMPLETE) {
+        l_error("game FBO %dx%d incomplete (0x%x): back to direct rendering", w, h, st);
+        glBindFramebuffer(GL_FRAMEBUFFER, s_bound_fbo);
+        s_game_fbo_active = 0;
+        return 0;
+    }
+
+    if (!s_blit_prog) {
+        static const char *fs_blit =
+            "precision mediump float;\n"
+            "varying vec2 vUV;\n"
+            "uniform sampler2D uTex;\n"
+            "void main() { gl_FragColor = vec4(texture2D(uTex, vUV).rgb, 1.0); }\n";
+        s_blit_prog = compile_blit_prog(fs_blit);
+    }
+    if (!s_sharp_prog) {
+        static const char *fs_sharp =
+            "precision mediump float;\n"
+            "varying vec2 vUV;\n"
+            "uniform sampler2D uTex;\n"
+            "uniform vec2 uTexel;\n"
+            "void main() {\n"
+            "  vec3 c = texture2D(uTex, vUV).rgb;\n"
+            "  vec3 b = texture2D(uTex, vUV + vec2(uTexel.x, 0.0)).rgb\n"
+            "         + texture2D(uTex, vUV - vec2(uTexel.x, 0.0)).rgb\n"
+            "         + texture2D(uTex, vUV + vec2(0.0, uTexel.y)).rgb\n"
+            "         + texture2D(uTex, vUV - vec2(0.0, uTexel.y)).rgb;\n"
+            "  gl_FragColor = vec4(clamp(c + 0.7 * (c - b * 0.25), 0.0, 1.0), 1.0);\n"
+            "}\n";
+        s_sharp_prog = compile_blit_prog(fs_sharp);
+    }
+
+    s_game_fbo_w = w;
+    s_game_fbo_h = h;
+    s_game_fbo_active = 1;
+    if (s_bound_fbo)
+        glBindFramebuffer(GL_FRAMEBUFFER, s_bound_fbo);
+    l_info("[glutil] game FBO %dx%d ready (depth24+stencil8)", w, h);
+    return 1;
+}
+
+void gl_game_present(int x, int y, int w, int h, int filter_mode) {
+    if (!s_game_fbo_active || !s_game_fbo)
+        return;
+
+    GLint prog = 0, active = 0, tex = 0, abuf = 0, vp[4] = {0}, en[2] = {0};
+    GLboolean blend = glIsEnabled(GL_BLEND), depth = glIsEnabled(GL_DEPTH_TEST),
+              sc = glIsEnabled(GL_SCISSOR_TEST), cull = glIsEnabled(GL_CULL_FACE),
+              sten = glIsEnabled(GL_STENCIL_TEST);
+    GLfloat cc[4] = {0};
+    glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+    glActiveTexture(GL_TEXTURE0);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex);
+    glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &abuf);
+    glGetIntegerv(GL_VIEWPORT, vp);
+    glGetFloatv(GL_COLOR_CLEAR_VALUE, cc);
+    for (int i = 0; i < 2; i++)
+        glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &en[i]);
+
+    int rt_w = REAL_SCREEN_W, rt_h = REAL_SCREEN_H;
+    glutil_get_render_target_size(&rt_w, &rt_h);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDisable(GL_BLEND);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_STENCIL_TEST);
+    glViewport(0, 0, rt_w, rt_h);
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    float x0 = (float)x / ((float)REAL_SCREEN_W * 0.5f) - 1.0f;
+    float x1 = (float)(x + w) / ((float)REAL_SCREEN_W * 0.5f) - 1.0f;
+    float y0 = 1.0f - (float)y / ((float)REAL_SCREEN_H * 0.5f);
+    float y1 = 1.0f - (float)(y + h) / ((float)REAL_SCREEN_H * 0.5f);
+    const GLfloat pos[8] = { x0, y0, x1, y0, x0, y1, x1, y1 };
+    const GLfloat uv[8]  = { 0.0f, 1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f };
+
+    GLuint use_prog = (filter_mode == 2 && s_sharp_prog) ? s_sharp_prog : s_blit_prog;
+    glUseProgram(use_prog);
+    glBindTexture(GL_TEXTURE_2D, s_game_tex);
+    GLint filt = (filter_mode == 0) ? GL_NEAREST : GL_LINEAR;
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filt);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filt);
+    glUniform1i(glGetUniformLocation(use_prog, "uTex"), 0);
+    if (use_prog == s_sharp_prog && s_game_fbo_w > 0 && s_game_fbo_h > 0) {
+        glUniform2f(glGetUniformLocation(use_prog, "uTexel"),
+                    1.0f / (float)s_game_fbo_w, 1.0f / (float)s_game_fbo_h);
+    }
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, pos);
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 0, uv);
+    glEnableVertexAttribArray(0);
+    glEnableVertexAttribArray(1);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+    for (int i = 0; i < 2; i++)
+        if (!en[i]) glDisableVertexAttribArray(i);
+    glBindBuffer(GL_ARRAY_BUFFER, (GLuint)abuf);
+    glBindTexture(GL_TEXTURE_2D, (GLuint)tex);
+    glActiveTexture((GLenum)active);
+    glUseProgram((GLuint)prog);
+    glViewport(vp[0], vp[1], vp[2], vp[3]);
+    glClearColor(cc[0], cc[1], cc[2], cc[3]);
+    if (blend) glEnable(GL_BLEND);
+    if (depth) glEnable(GL_DEPTH_TEST);
+    if (sc) glEnable(GL_SCISSOR_TEST);
+    if (cull) glEnable(GL_CULL_FACE);
+    if (sten) glEnable(GL_STENCIL_TEST);
+    glBindFramebuffer(GL_FRAMEBUFFER, s_bound_fbo ? s_bound_fbo : s_game_fbo);
 }
 
 // Missing GL functions from vitaGL

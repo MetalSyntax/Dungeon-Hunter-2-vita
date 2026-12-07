@@ -16,7 +16,10 @@
 #include "utils/logger.h"
 #include "utils/dialog.h"
 #include "video.h"
+#include "reimpl/io.h"
 #include "audio.h"
+#include "menu_nav.h"
+#include "port_menu.h"
 
 #include <psp2/kernel/threadmgr.h>
 #include <psp2/kernel/processmgr.h>
@@ -105,18 +108,17 @@ static const struct { unsigned int btn; int keycode; } btn_map[] = {
     { SCE_CTRL_LEFT,     AKEYCODE_DPAD_LEFT },
     { SCE_CTRL_RIGHT,    AKEYCODE_DPAD_RIGHT },
     { SCE_CTRL_CROSS,    AKEYCODE_DPAD_CENTER },
-    { SCE_CTRL_L1,       AKEYCODE_MENU },
 };
 #define BTN_MAP_COUNT (sizeof(btn_map) / sizeof(btn_map[0]))
 
 /**
  * @brief Mapping physical action buttons to synthetic touch presses on HUD.
  */
-static const struct { unsigned int btn; int x; int y; long long pointer_id; const char *name; } action_btn_map[] = {
-    { SCE_CTRL_CROSS,    850, 450, 1, "Primary attack (sword icon, bottom-right)" },
-    { SCE_CTRL_SQUARE,   686, 467, 2, "Skill 1 (cyan box, bottom-left of cluster)" },
-    { SCE_CTRL_TRIANGLE, 905, 240, 3, "Skill 2 (golden lightning wheel icon, upper-right)" },
-    { SCE_CTRL_R1,       905,  60, 4, "Health potion (red flask icon, top-right)" },
+static const struct { int bind_idx; int x; int y; long long pointer_id; const char *name; } action_btn_map[] = {
+    { A_ATTACK, 850, 450, 1, "Primary attack (sword icon, bottom-right)" },
+    { A_SKILL1, 686, 467, 2, "Skill 1 (cyan box, bottom-left of cluster)" },
+    { A_SKILL2, 905, 240, 3, "Skill 2 (golden lightning wheel icon, upper-right)" },
+    { A_POTION, 905,  60, 4, "Health potion (red flask icon, top-right)" },
     // Circulo, START y SELECT ya NO estan aca: pasaron a llamadas directas al
     // motor (ver el bloque de hud_trigger_skill()/hud_toggle_menu_state()).
     //
@@ -319,7 +321,10 @@ static void *(* gameswf_character_get_parent)(void *this_);
 static void *(* DebugCachedCharacter_GetChar)(void *this_);
 
 static void hud_apply_bottom_controls_opacity(void *h) {
+    static float s_last_alpha = -1.0f;
+    if (!g_touch_hidden && s_last_alpha == HUD_ALPHA_FULL) return;
     if (!h || !DebugCachedCharacter_GetChar || !gameswf_character_set_cxform) return;
+    s_last_alpha = s_cxform_hud.m_[3][0];
 
     // Offsets de DebugCachedCharacter para los controles inferiores:
     // +0x4c: Joystick (contiene stick como hijo)
@@ -603,11 +608,14 @@ int main() {
     JNI_OnLoad(&jvm);
 
 
+    port_config_load();
     gl_init();
+    port_menu_gl_ready();
     l_success("PVR_PSP2 initialized.");
 
     video_init();
     audio_init();
+    menu_nav_init();
 
     if (nativeGetInfo) {
         nativeGetInfo(&jni, NULL, (jstring)DATA_PATH, (jstring)"EN", (jstring)"PSVita", (jstring)"Sony");
@@ -629,6 +637,7 @@ int main() {
 
     if (nativeOnSurfaceChanged) nativeOnSurfaceChanged(&jni, NULL, SCREEN_W, SCREEN_H);
 
+    l_error("[boot] t=%llums: entering main loop", sceKernelGetProcessTimeWide() / 1000);
     l_success("Starting main loop...");
     sceTouchSetSamplingState(SCE_TOUCH_PORT_FRONT, SCE_TOUCH_SAMPLING_STATE_START);
 
@@ -660,49 +669,88 @@ int main() {
     }
 #endif
 
+    int wait_menu_release = 0;
+
     /**
      * @brief Main event handling and rendering loop.
      */
     while (1) {
         sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DEFAULT);
+
         // sceCtrlPeekBufferPositive() por si sola no traia lx/ly (siempre 128,
         // log_029.log: 133/133 muestras identicas) una vez que main() llama
         // sceCtrlSetSamplingModeExt(ANALOG_WIDE) -- ese modo lo consume el
-        // buffer "Ext2", no el basico. Mismo patron que MC2BPegasus-Vita y
-        // asphalt8-vita (los unicos ports hermanos que leen el stick de
-        // verdad, no solo botones): PeekBufferPositiveExt2 primero, con el
-        // basico como fallback si por algun motivo devuelve error.
+        // buffer "Ext2", no el basico.
         if (sceCtrlPeekBufferPositiveExt2(0, &pad, 1) <= 0) {
             sceCtrlPeekBufferPositive(0, &pad, 1);
         }
         sceTouchPeek(SCE_TOUCH_PORT_FRONT, &touch, 1);
 
-        if ((pad.buttons & SCE_CTRL_START) && (pad.buttons & SCE_CTRL_SELECT)) break;
+        if (vita_menu_active()) {
+            uint32_t m_pressed = pad.buttons & ~old_buttons;
+            old_buttons = pad.buttons;
+            if (vita_menu_update(pad.buttons, m_pressed, &touch)) {
+                wait_menu_release = 1;
+            }
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            vita_menu_render();
+            vita_menu_mark_stable();
+            gl_swap();
+            continue;
+        } else if ((pad.buttons & SCE_CTRL_START) && (pad.buttons & SCE_CTRL_SELECT) &&
+                   !((old_buttons & SCE_CTRL_START) && (old_buttons & SCE_CTRL_SELECT)) &&
+                   !wait_menu_release) {
+            for (int i = 0; i < ACTION_BTN_MAP_COUNT; i++) {
+                if (s_action_down_sent[i]) {
+                    int lx, ly;
+                    if (!glutil_screen_touch_to_logical(action_btn_map[i].x, action_btn_map[i].y, &lx, &ly)) {
+                        lx = action_btn_map[i].x; ly = action_btn_map[i].y;
+                    }
+                    if (nativeOnTouch) nativeOnTouch(&jni, NULL, 0, lx, ly,
+                                                      action_btn_map[i].pointer_id, 0, 0);
+                    s_action_down_sent[i] = 0;
+                }
+            }
+            if (last_touch && nativeOnTouch) {
+                nativeOnTouch(&jni, NULL, 0, last_tx, last_ty, 0, 0, 0);
+                last_touch = 0;
+            }
+            old_buttons = pad.buttons;
+            menu_open();
+            continue;
+        }
+
+        if (wait_menu_release) {
+            if (pad.buttons) {
+                old_buttons = pad.buttons;
+                goto render_frame;
+            }
+            wait_menu_release = 0;
+        }
 
         unsigned int pressed = pad.buttons & ~old_buttons;
         unsigned int released = old_buttons & ~pad.buttons;
         old_buttons = pad.buttons;
 
-        // Combo L + R: alterna la opacidad de los controles inferiores del HUD
-        // entre 1% (por defecto: se juega con los botones fisicos) y 100% (para
-        // volver a usarlos con el tactil). Mientras el combo esta enganchado se
-        // comen los eventos de L1/R1 para que no dispare ademas la pocion (R1)
-        // ni el AKEYCODE_MENU (L1).
+        // Sincronizar opacidad del HUD con g_touch_hidden (menu de extras o L+R).
+        s_cxform_hud.m_[3][0] = g_touch_hidden ? HUD_ALPHA_DIM : HUD_ALPHA_FULL;
+
+        // Combo L + R: alterna la opacidad de los controles inferiores del HUD.
         {
             const unsigned int SHOULDERS = SCE_CTRL_L1 | SCE_CTRL_R1;
             static int combo_latched = 0;
             if ((pad.buttons & SHOULDERS) == SHOULDERS) {
                 if (!combo_latched) {
                     combo_latched = 1;
-                    s_cxform_hud.m_[3][0] = (s_cxform_hud.m_[3][0] < 0.5f)
-                                          ? HUD_ALPHA_FULL : HUD_ALPHA_DIM;
+                    g_touch_hidden = !g_touch_hidden;
+                    s_cxform_hud.m_[3][0] = g_touch_hidden ? HUD_ALPHA_DIM : HUD_ALPHA_FULL;
+                    port_config_save();
                     l_warn("[hud_opacity] L+R -> bottom HUD controls alpha = %d%%",
                            (int) (s_cxform_hud.m_[3][0] * 100.0f + 0.5f));
-                    // Si R1 ya habia mandado su touch DOWN antes de que entrara
-                    // L1, hay que soltarlo aca a mano: al comernos su `released`
-                    // el motor se quedaria con un dedo pegado en ese slot.
                     for (int i = 0; i < ACTION_BTN_MAP_COUNT; i++) {
-                        if (!(action_btn_map[i].btn & SHOULDERS)) continue;
+                        if (!(g_bind[action_btn_map[i].bind_idx] & SHOULDERS)) continue;
                         if (!s_action_down_sent[i]) continue;
                         int cx, cy;
                         if (!glutil_screen_touch_to_logical(action_btn_map[i].x,
@@ -723,52 +771,62 @@ int main() {
             }
         }
 
-        for (int i = 0; i < BTN_MAP_COUNT; i++) {
-            if (pressed & btn_map[i].btn) pending_key_down = btn_map[i].keycode;
-            if (released & btn_map[i].btn) pending_key_up = btn_map[i].keycode;
-        }
-
-        // Circulo / START / SELECT no pasan por touch sintetico (ver el bloque
-        // de comentarios de hud_trigger_skill()). START+SELECT juntos sigue
-        // siendo el atajo de salida de mas arriba, asi que ninguno de los dos
-        // actua mientras el otro este apretado.
-        if (pressed & SCE_CTRL_CIRCLE) hud_trigger_skill(CIRCLE_SKILL_SLOT);
-        if ((pressed & SCE_CTRL_START) && !(pad.buttons & SCE_CTRL_SELECT))
+        // Toggles de menu remapeables (por defecto START = pausa, SELECT = personaje).
+        if ((pressed & g_bind[A_PAUSE]) && !(pad.buttons & SCE_CTRL_SELECT))
             hud_toggle_menu_state("menu_Ingame", 0);
-        if ((pressed & SCE_CTRL_SELECT) && !(pad.buttons & SCE_CTRL_START))
+        if ((pressed & g_bind[A_CHAR_MENU]) && !(pad.buttons & SCE_CTRL_START))
             hud_toggle_menu_state("menu_CharacterMenu", 1);
+
+        int in_menu = menu_nav_update(&pad, pressed, released);
 
         SceRtcTick now_tick;
         sceRtcGetCurrentTick(&now_tick);
 
-        for (int i = 0; i < ACTION_BTN_MAP_COUNT; i++) {
-            int lx, ly;
-            if (!glutil_screen_touch_to_logical(action_btn_map[i].x, action_btn_map[i].y, &lx, &ly)) {
-                lx = action_btn_map[i].x; ly = action_btn_map[i].y;
+        if (!in_menu) {
+            for (int i = 0; i < BTN_MAP_COUNT; i++) {
+                if (pressed & btn_map[i].btn) pending_key_down = btn_map[i].keycode;
+                if (released & btn_map[i].btn) pending_key_up = btn_map[i].keycode;
             }
-            if (pressed & action_btn_map[i].btn) {
-                if (now_tick.tick - last_touch_down_us >= 250000) { // 250ms debounce
-                    last_touch_down_us = now_tick.tick;
-                    l_debug("action_btn: synthetic touch DOWN (%d,%d)->(%d,%d) ptr=%lld [%s]",
+
+            if (pressed & g_bind[A_SKILL3]) hud_trigger_skill(CIRCLE_SKILL_SLOT);
+            if (pressed & g_bind[A_SKILL4]) hud_trigger_skill(1);
+
+            for (int i = 0; i < ACTION_BTN_MAP_COUNT; i++) {
+                uint32_t mask = g_bind[action_btn_map[i].bind_idx];
+                int lx, ly;
+                if (!glutil_screen_touch_to_logical(action_btn_map[i].x, action_btn_map[i].y, &lx, &ly)) {
+                    lx = action_btn_map[i].x; ly = action_btn_map[i].y;
+                }
+                if (pressed & mask) {
+                    if (now_tick.tick - last_touch_down_us >= 250000) { // 250ms debounce
+                        last_touch_down_us = now_tick.tick;
+                        l_debug("action_btn: synthetic touch DOWN (%d,%d)->(%d,%d) ptr=%lld [%s]",
+                                action_btn_map[i].x, action_btn_map[i].y, lx, ly, action_btn_map[i].pointer_id, action_btn_map[i].name);
+                        if (nativeOnTouch) nativeOnTouch(&jni, NULL, 1, lx, ly,
+                                                          action_btn_map[i].pointer_id, 0, 0);
+                        s_action_down_sent[i] = 1;
+                    }
+                }
+                // Solo se manda el UP si el DOWN realmente se mando.
+                if ((released & mask) && s_action_down_sent[i]) {
+                    l_debug("action_btn: synthetic touch UP (%d,%d)->(%d,%d) ptr=%lld [%s]",
                             action_btn_map[i].x, action_btn_map[i].y, lx, ly, action_btn_map[i].pointer_id, action_btn_map[i].name);
-                    if (nativeOnTouch) nativeOnTouch(&jni, NULL, 1, lx, ly,
+                    if (nativeOnTouch) nativeOnTouch(&jni, NULL, 0, lx, ly,
                                                       action_btn_map[i].pointer_id, 0, 0);
-                    s_action_down_sent[i] = 1;
+                    s_action_down_sent[i] = 0;
                 }
             }
-            // Solo se manda el UP si el DOWN realmente se mando: si el debounce
-            // de arriba se lo comio, mandar el UP igual sueltaba un puntero que
-            // el motor nunca vio bajar -- como appOnTouch es single-touch (ver
-            // bloque de comentarios de stick_update()), ese UP huerfano
-            // desincroniza su unico estado de touch y deja al personaje sin
-            // responder a NINGUN boton hasta reiniciar (visto en consola real
-            // presionando START justo despues de otro boton).
-            if ((released & action_btn_map[i].btn) && s_action_down_sent[i]) {
-                l_debug("action_btn: synthetic touch UP (%d,%d)->(%d,%d) ptr=%lld [%s]",
-                        action_btn_map[i].x, action_btn_map[i].y, lx, ly, action_btn_map[i].pointer_id, action_btn_map[i].name);
-                if (nativeOnTouch) nativeOnTouch(&jni, NULL, 0, lx, ly,
-                                                  action_btn_map[i].pointer_id, 0, 0);
-                s_action_down_sent[i] = 0;
+        } else {
+            for (int i = 0; i < ACTION_BTN_MAP_COUNT; i++) {
+                if (s_action_down_sent[i]) {
+                    int lx, ly;
+                    if (!glutil_screen_touch_to_logical(action_btn_map[i].x, action_btn_map[i].y, &lx, &ly)) {
+                        lx = action_btn_map[i].x; ly = action_btn_map[i].y;
+                    }
+                    if (nativeOnTouch) nativeOnTouch(&jni, NULL, 0, lx, ly,
+                                                      action_btn_map[i].pointer_id, 0, 0);
+                    s_action_down_sent[i] = 0;
+                }
             }
         }
 
@@ -803,7 +861,9 @@ int main() {
         // Escribe directo en HUDControls (ver bloque de arriba); no toca el
         // touch, asi que no compite por el unico slot tactil del motor con los
         // botones de accion o el touch real.
-        stick_update(&pad);
+        if (!in_menu) {
+            stick_update(&pad);
+        }
 
         if (pending_key_down != -1 && nativeKeyDown) { nativeKeyDown(&jni, NULL, pending_key_down); pending_key_down = -1; }
         if (pending_key_up != -1 && nativeKeyUp) { nativeKeyUp(&jni, NULL, pending_key_up); pending_key_up = -1; }
@@ -819,7 +879,36 @@ int main() {
         // presupuesto de frame que estamos tratando de bajar de 180ms a 33ms.
         // Si hace falta volver a rastrear un cuelgue del loop, reactivarlo detras
         // de un #ifdef propio, nunca como l_warn incondicional.
+render_frame: ;
+        int need_fbo = (g_aspect_original || g_filter_mode != FILTER_SMOOTH);
+        int rt_w = SCREEN_W, rt_h = SCREEN_H;
+        glutil_get_render_target_size(&rt_w, &rt_h);
+        int fbo_ok = gl_game_fbo_set_active(need_fbo, rt_w, rt_h);
+        uint64_t render_t0 = sceKernelGetProcessTimeWide();
+        IoProf io0 = g_io_prof;
+        unsigned long long tex0 = g_tex_upload_us;
         if (nativeRender) nativeRender(&jni, NULL);
+        {
+            // Load-time timeline: every frame slower than 200ms says where its time went
+            // (disk open / disk read / GPU texture upload / the rest = engine CPU work).
+            static int slow_logged = 0;
+            uint64_t render_us = sceKernelGetProcessTimeWide() - render_t0;
+            if (render_us > 200000 && slow_logged < 400) {
+                slow_logged++;
+                unsigned long long open_us = g_io_prof.open_us - io0.open_us;
+                unsigned long long read_us = g_io_prof.read_us - io0.read_us;
+                unsigned long long tex_us = g_tex_upload_us - tex0;
+                unsigned long long rw_us = g_io_prof.rw_us - io0.rw_us;
+                l_error("[boot] t=%llums frame=%d render=%llums | open=%llums (%u opens, %u miss) read=%llums (%uKB) "
+                        "tex=%llums rw=%llums (%u calls) other=%lldms | last=%s",
+                        render_t0 / 1000, g_loop_iter, render_us / 1000, open_us / 1000,
+                        g_io_prof.opens - io0.opens, g_io_prof.misses - io0.misses, read_us / 1000,
+                        (g_io_prof.read_bytes - io0.read_bytes) / 1024, tex_us / 1000,
+                        rw_us / 1000, g_io_prof.rw_calls - io0.rw_calls,
+                        ((long long) render_us - (long long) (open_us + read_us + tex_us + rw_us)) / 1000,
+                        g_io_prof.last_file);
+            }
+        }
 
         {
             // One-shot language sanitize (replaces the old 180-frame forced
@@ -862,6 +951,7 @@ int main() {
             }
         }
 
+#ifdef DEBUG_SOLOADER
         {
             static int diag_frame = 0;
             if ((diag_frame++ % 60) == 0) {
@@ -874,6 +964,7 @@ int main() {
                 gl_log_render_diag(diag_frame);
             }
         }
+#endif
 
         {
             static SceRtcTick fps_last_tick;
@@ -895,6 +986,14 @@ int main() {
             }
         }
 
+        menu_nav_draw();
+        if (fbo_ok) {
+            gl_game_present(g_aspect_original ? ORIG_X : 0, 0,
+                            g_aspect_original ? ORIG_W : SCREEN_W, SCREEN_H,
+                            g_filter_mode);
+        }
+        vita_menu_render();
+        vita_menu_mark_stable();
         gl_swap();
         g_loop_iter++;
     }
@@ -930,6 +1029,6 @@ int main() {
         nativePause(&jni, NULL, 1);
     }
 
-    sceKernelExitDeleteThread(0);
+    sceKernelExitProcess(0);
     return 0;
 }

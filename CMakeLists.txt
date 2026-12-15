@@ -189,7 +189,21 @@ add_executable(${CMAKE_PROJECT_NAME}
 add_subdirectory(lib/libc_bridge)
 add_dependencies(${CMAKE_PROJECT_NAME} SceLibcBridge)
 
-add_subdirectory("/Volumes/TOSHIBA EXT/PSVITA Develop/menu-extras-vita" vita_extras_menu)
+# vita_extras_menu: central module, auto-updated from GitHub.
+# A local sibling checkout (../menu-extras-vita) wins when present;
+# otherwise FetchContent clones `main` at configure time.
+if(NOT DEFINED VITA_EXTRAS_MENU_GIT_TAG)
+    set(VITA_EXTRAS_MENU_GIT_TAG main)
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../menu-extras-vita/CMakeLists.txt")
+    add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../menu-extras-vita" vita_extras_menu)
+else()
+    include(FetchContent)
+    FetchContent_Declare(vita_extras_menu
+        GIT_REPOSITORY https://github.com/MetalSyntax/menu-extras-vita.git
+        GIT_TAG ${VITA_EXTRAS_MENU_GIT_TAG})
+    FetchContent_MakeAvailable(vita_extras_menu)
+endif()
 
 target_include_directories(${CMAKE_PROJECT_NAME} SYSTEM
                            PUBLIC ${CMAKE_SOURCE_DIR}/lib
